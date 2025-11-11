@@ -8,6 +8,7 @@ from datetime import timedelta, datetime
 import os
 import graphviz
 from urllib.parse import unquote
+import xml.etree.ElementTree as ET
 
 def normalize_url(url, preserve_trailing_slash=False):
     """Normalize the URL to prevent duplicate crawling."""
@@ -74,11 +75,111 @@ def get_path_segments(url):
         return [parsed.netloc]
     return [parsed.netloc] + path.split('/')
 
-def create_url_tree(successful_urls, failed_urls, output_file):
+def get_sitemap_urls(base_url):
+    """
+    Fetch and extract URLs from sitemap.xml or sitemap_index.xml.
+    Returns a tuple: (list of URLs, count) or ([], 0) if no sitemap is found.
+    """
+    parsed_base = urlparse(base_url)
+    base_domain = f"{parsed_base.scheme}://{parsed_base.netloc}"
+    
+    # Common sitemap locations
+    sitemap_urls = [
+        f"{base_domain}/sitemap.xml",
+        f"{base_domain}/sitemap_index.xml",
+        f"{base_domain}/sitemap-index.xml"
+    ]
+    
+    sitemap_url = None
+    for url in sitemap_urls:
+        try:
+            response = requests.get(url, timeout=10)
+            if response.status_code == 200:
+                # Check if it's actually XML
+                if 'xml' in response.headers.get('content-type', '').lower() or response.text.strip().startswith('<?xml'):
+                    sitemap_url = url
+                    break
+        except Exception:
+            continue
+    
+    if not sitemap_url:
+        return [], 0
+    
+    try:
+        response = requests.get(sitemap_url, timeout=10)
+        if response.status_code != 200:
+            return [], 0
+        
+        root = ET.fromstring(response.content)
+        
+        # Extract namespace if present
+        def get_namespace(tag):
+            if '}' in tag:
+                return tag.split('}')[0].strip('{')
+            return None
+        
+        namespace_uri = get_namespace(root.tag)
+        namespace = {'ns': namespace_uri} if namespace_uri else {}
+        
+        all_urls = []
+        
+        # Check if it's a sitemap index (contains sitemap references)
+        if root.tag.endswith('sitemapindex') or 'sitemapindex' in root.tag.lower():
+            # It's a sitemap index, get URLs from all referenced sitemaps
+            sitemap_elements = root.findall('.//ns:sitemap', namespace) if namespace else root.findall('.//sitemap')
+            
+            for sitemap in sitemap_elements:
+                loc = sitemap.find('ns:loc', namespace) if namespace else sitemap.find('loc')
+                if loc is not None and loc.text:
+                    # Recursively get URLs from this sitemap
+                    try:
+                        sub_response = requests.get(loc.text, timeout=10)
+                        if sub_response.status_code == 200:
+                            sub_root = ET.fromstring(sub_response.content)
+                            sub_namespace_uri = get_namespace(sub_root.tag)
+                            sub_namespace = {'ns': sub_namespace_uri} if sub_namespace_uri else {}
+                            url_elements = sub_root.findall('.//ns:url', sub_namespace) if sub_namespace else sub_root.findall('.//url')
+                            
+                            for url_elem in url_elements:
+                                url_loc = url_elem.find('ns:loc', sub_namespace) if sub_namespace else url_elem.find('loc')
+                                if url_loc is not None and url_loc.text:
+                                    all_urls.append(url_loc.text)
+                    except Exception:
+                        continue
+        else:
+            # Regular sitemap, get URLs directly
+            url_elements = root.findall('.//ns:url', namespace) if namespace else root.findall('.//url')
+            for url_elem in url_elements:
+                loc = url_elem.find('ns:loc', namespace) if namespace else url_elem.find('loc')
+                if loc is not None and loc.text:
+                    all_urls.append(loc.text)
+        
+        return all_urls, len(all_urls)
+    except Exception as e:
+        return [], 0
+
+def count_sitemap_urls(base_url):
+    """
+    Fetch and count URLs from sitemap.xml or sitemap_index.xml.
+    Returns the count of URLs found in the sitemap(s), or 0 if no sitemap is found.
+    """
+    _, count = get_sitemap_urls(base_url)
+    return count
+
+def create_url_tree(successful_urls, failed_urls, output_file, sitemap_count=0):
     """Create and save a tree visualization of URL structure."""
     # Create a new directed graph
     dot = graphviz.Digraph(comment='URL Tree Structure')
     dot.attr(rankdir='LR')  # Left to right layout
+    
+    # Add sitemap count as a graph label at the top
+    if sitemap_count > 0:
+        dot.attr(label=f'URLs in sitemap: {sitemap_count}', 
+                labelloc='t', 
+                labeljust='l',
+                fontname='Arial',
+                fontsize='14',
+                fontcolor='black')
     
     # Set default graph attributes for successful URLs
     dot.attr('node', shape='box', 
@@ -152,9 +253,17 @@ def create_url_tree(successful_urls, failed_urls, output_file):
         except Exception as e:
             print(f"Error generating tree visualization: {str(e)}")
 
-def crawl_website(start_url, domain, preserve_trailing_slash=False):
+def crawl_website(start_url, domain, preserve_trailing_slash=False, timeout=10, seed_urls=None):
     visited = set()
-    to_visit = deque([normalize_url(start_url, preserve_trailing_slash)])
+    # Start with the initial URL and any seed URLs from sitemap
+    initial_urls = [normalize_url(start_url, preserve_trailing_slash)]
+    if seed_urls:
+        # Add seed URLs, normalizing them
+        for seed_url in seed_urls:
+            normalized = normalize_url(seed_url, preserve_trailing_slash)
+            if domain.lower() in normalized.lower() and normalized not in initial_urls:
+                initial_urls.append(normalized)
+    to_visit = deque(initial_urls)
     start_time = time.time()
     pages_crawled = 0
     
@@ -180,7 +289,7 @@ def crawl_website(start_url, domain, preserve_trailing_slash=False):
         pages_crawled += 1
 
         try:
-            response = requests.get(url, timeout=10)
+            response = requests.get(url, timeout=timeout)
             if response.status_code != 200:
                 print(f"\nSkipping {url} - Status code: {response.status_code}")
                 # Track failed URLs by status code
@@ -255,6 +364,8 @@ if __name__ == "__main__":
                        help='Output file name (default: crawled_urls.txt)')
     parser.add_argument('--trailing-slash', action='store_true',
                        help='Preserve trailing slashes in output URLs')
+    parser.add_argument('--timeout', type=int, default=10,
+                       help='Request timeout in seconds (default: 10)')
     
     args = parser.parse_args()
     
@@ -267,7 +378,19 @@ if __name__ == "__main__":
     if args.trailing_slash:
         print("Trailing slashes will be preserved in output URLs")
     
-    successful_links, failed_links = crawl_website(args.url, domain, args.trailing_slash)
+    # Check for sitemap and get URLs
+    print("\nChecking for sitemap...")
+    sitemap_urls, sitemap_count = get_sitemap_urls(args.url)
+    if sitemap_count > 0:
+        print(f"Found sitemap with {sitemap_count} URLs")
+        # Use sitemap URLs as seed URLs to help with JavaScript SPAs that don't have links in HTML
+        print(f"Using sitemap URLs as seed URLs for crawling")
+        seed_urls = sitemap_urls
+    else:
+        print("No sitemap found")
+        seed_urls = None
+    
+    successful_links, failed_links = crawl_website(args.url, domain, args.trailing_slash, args.timeout, seed_urls)
     
     # Generate timestamp-based filename
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -276,6 +399,10 @@ if __name__ == "__main__":
     
     # Write results to a file
     with open(output_file, "w", encoding="utf-8") as f:
+        # Write sitemap count at the top if available
+        if sitemap_count > 0:
+            f.write(f"URLs in sitemap: {sitemap_count}\n\n")
+        
         # Write successful URLs first
         f.write("=== SUCCESSFUL PAGES (200) ===\n")
         for link in sorted(successful_links):
@@ -290,7 +417,9 @@ if __name__ == "__main__":
                     f.write(link + "\n")
     
     print(f"Completed. Found {len(successful_links)} successful URLs.")
+    if sitemap_count > 0:
+        print(f"URLs in sitemap: {sitemap_count}")
     print(f"Results have been written to {output_file}")
     
     # Generate and save the URL tree visualization
-    create_url_tree(successful_links, failed_links, output_file)
+    create_url_tree(successful_links, failed_links, output_file, sitemap_count)
